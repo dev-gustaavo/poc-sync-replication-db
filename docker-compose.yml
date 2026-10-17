@@ -1,0 +1,203 @@
+name: poc-replication-db
+
+x-node-env: &node-env
+  REPL_USER: replicator
+  REPL_PASSWORD: replicator_pwd
+  # Usados pelo entrypoint/monitor para descobrir quem e primary.
+  PEERS: postgres-leader postgres-follower-1 postgres-follower-2 postgres-follower-3
+  DB_USER: app
+  DB_PASSWORD: app_password
+  DB_NAME: products
+  # off: sem protecao (permite estudar split-brain). on: STONITH + reclone do ex-leader.
+  FENCING: ${FENCING:-off}
+
+x-pg-image: &pg-image
+  image: poc-replication-db-pg:17
+  build: ./docker/image
+
+# Todo no recebe os mesmos parametros: qualquer um pode virar primary apos failover.
+x-pg-command: &pg-command
+  - postgres
+  - -c
+  - wal_level=replica
+  - -c
+  - max_wal_senders=10
+  - -c
+  - max_replication_slots=10
+  # Evita "requested WAL segment has already been removed" quando os followers clonam em paralelo
+  # e quando standbys se reapontam para o novo primary.
+  - -c
+  - wal_keep_size=1GB
+  - -c
+  - synchronous_commit=on
+  # Standby percebe primary morto/isolado em ~10s (padrao 60s); acelera os experimentos de particao.
+  - -c
+  - wal_receiver_timeout=10s
+  # synchronous_standby_names NAO fica aqui: o entrypoint repassa estes -c ao servidor
+  # temporario do initdb, e o CREATE DATABASE travaria esperando followers inexistentes.
+  # Valor inicial vem de docker/leader/10-init-replication.sh; apos failover o monitor reescreve.
+
+services:
+  postgres-leader:
+    <<: *pg-image
+    container_name: postgres-leader
+    environment:
+      <<: *node-env
+      NODE_HOST: postgres-leader
+      NODE_NAME: leader
+      INITIAL_ROLE: primary
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app_password
+      POSTGRES_DB: products
+      PGDATA: /var/lib/postgresql/data
+    cap_add:
+      - NET_ADMIN   # tc netem (chaos.sh latency)
+    entrypoint: ["/usr/local/bin/node-entrypoint.sh"]
+    command: *pg-command
+    volumes:
+      - leader-data:/var/lib/postgresql/data
+      - ./docker/node/entrypoint.sh:/usr/local/bin/node-entrypoint.sh:ro
+      - ./docker/common/common.sh:/usr/local/bin/common.sh:ro
+      - ./docker/leader/10-init-replication.sh:/docker-entrypoint-initdb.d/10-init-replication.sh:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      # pg_isready passa mesmo sem o banco 'products' existir; faz uma query real.
+      test: ["CMD-SHELL", "psql -U app -d products -c 'SELECT 1' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - replnet
+
+  postgres-follower-1:
+    <<: *pg-image
+    container_name: postgres-follower-1
+    restart: on-failure
+    depends_on:
+      postgres-leader:
+        condition: service_healthy
+    environment:
+      <<: *node-env
+      NODE_HOST: postgres-follower-1
+      NODE_NAME: f1
+      INITIAL_ROLE: standby
+      PGDATA: /var/lib/postgresql/data
+    cap_add:
+      - NET_ADMIN   # tc netem (chaos.sh latency)
+    entrypoint: ["/usr/local/bin/node-entrypoint.sh"]
+    command: *pg-command
+    volumes:
+      - follower1-data:/var/lib/postgresql/data
+      - ./docker/node/entrypoint.sh:/usr/local/bin/node-entrypoint.sh:ro
+      - ./docker/common/common.sh:/usr/local/bin/common.sh:ro
+    ports:
+      - "5433:5432"
+    networks:
+      - replnet
+
+  postgres-follower-2:
+    <<: *pg-image
+    container_name: postgres-follower-2
+    restart: on-failure
+    depends_on:
+      postgres-leader:
+        condition: service_healthy
+    environment:
+      <<: *node-env
+      NODE_HOST: postgres-follower-2
+      NODE_NAME: f2
+      INITIAL_ROLE: standby
+      PGDATA: /var/lib/postgresql/data
+    cap_add:
+      - NET_ADMIN   # tc netem (chaos.sh latency)
+    entrypoint: ["/usr/local/bin/node-entrypoint.sh"]
+    command: *pg-command
+    volumes:
+      - follower2-data:/var/lib/postgresql/data
+      - ./docker/node/entrypoint.sh:/usr/local/bin/node-entrypoint.sh:ro
+      - ./docker/common/common.sh:/usr/local/bin/common.sh:ro
+    ports:
+      - "5434:5432"
+    networks:
+      - replnet
+
+  postgres-follower-3:
+    <<: *pg-image
+    container_name: postgres-follower-3
+    restart: on-failure
+    depends_on:
+      postgres-leader:
+        condition: service_healthy
+    environment:
+      <<: *node-env
+      NODE_HOST: postgres-follower-3
+      NODE_NAME: f3
+      INITIAL_ROLE: standby
+      PGDATA: /var/lib/postgresql/data
+    cap_add:
+      - NET_ADMIN   # tc netem (chaos.sh latency)
+    entrypoint: ["/usr/local/bin/node-entrypoint.sh"]
+    command: *pg-command
+    volumes:
+      - follower3-data:/var/lib/postgresql/data
+      - ./docker/node/entrypoint.sh:/usr/local/bin/node-entrypoint.sh:ro
+      - ./docker/common/common.sh:/usr/local/bin/common.sh:ro
+    ports:
+      - "5435:5432"
+    networks:
+      - replnet
+
+  # Failover caseiro: detecta primary morto, promove o standby com maior LSN e reaponta os demais.
+  # E um ponto unico de falha (ver README) — proposital, para fins didaticos.
+  monitor:
+    <<: *pg-image
+    container_name: pg-monitor
+    restart: unless-stopped
+    depends_on:
+      postgres-leader:
+        condition: service_healthy
+    environment:
+      <<: *node-env
+      INTERVAL: "2"
+      FAIL_THRESHOLD: "3"
+    entrypoint: ["/usr/local/bin/monitor.sh"]
+    volumes:
+      - ./docker/monitor/monitor.sh:/usr/local/bin/monitor.sh:ro
+      # STONITH: o monitor para containers pela API do Docker. Equivale a root no host: so para POC.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./docker/common/common.sh:/usr/local/bin/common.sh:ro
+    networks:
+      - replnet
+
+  api:
+    build: .
+    container_name: products-api
+    restart: on-failure
+    depends_on:
+      postgres-leader:
+        condition: service_healthy
+      postgres-follower-1:
+        condition: service_started
+      postgres-follower-2:
+        condition: service_started
+      postgres-follower-3:
+        condition: service_started
+    environment:
+      # Lista de TODOS os nos: a API descobre sozinha quem e primary (pg_is_in_recovery).
+      DB_NODE_URLS: jdbc:postgresql://postgres-leader:5432/products,jdbc:postgresql://postgres-follower-1:5432/products,jdbc:postgresql://postgres-follower-2:5432/products,jdbc:postgresql://postgres-follower-3:5432/products
+      DB_USER: app
+      DB_PASSWORD: app_password
+    ports:
+      - "8080:8080"
+    networks:
+      - replnet
+
+volumes:
+  leader-data:
+  follower1-data:
+  follower2-data:
+  follower3-data:
+networks:
+  replnet:
+    driver: bridge
