@@ -4,7 +4,7 @@ Laboratório para **provocar e observar** o que acontece num cluster PostgreSQL 
 replicação: latência, partição de rede, queda de follower, queda do leader, promoção de um
 novo leader, split-brain e como evitá-lo (fencing).
 
-O cluster tem 1 leader + 3 followers (replicação física por streaming, **síncrona**), um
+O cluster tem 1 leader + 3 followers + 1 réplica sob demanda (experiências 8 e 9; replicação física por streaming, **síncrona**), um
 **monitor** que faz failover automático e uma **API de produtos** (Spring Boot) que serve de
 cliente: ela escreve no primary, lê dos standbys e descobre sozinha quem é quem.
 
@@ -17,7 +17,7 @@ cliente: ela escreve no primary, lê dos standbys e descobre sozinha quem é que
 2. [Subir](#subir)
 3. [A aplicação e seus endpoints](#a-aplicação-e-seus-endpoints)
 4. [Ferramentas de observação](#ferramentas-de-observação)
-5. [Experimentos](#experimentos)
+5. [Experimentos](#experimentos) (8 e 9: réplica nova sob carga e reciclagem do WAL)
 6. [Fencing](#fencing-evitando-o-split-brain)
 7. [Limitações](#limitações-conscientes)
 8. [Referência](#referência)
@@ -129,7 +129,10 @@ docker compose logs -f api | grep -E "ROUTING|TOPOLOGY"
 | `./docker/scripts/cluster-status.sh` | Papel, **timeline** e ids de produtos de cada nó. Dois `PRIMARY` com timelines diferentes = split-brain. |
 | `curl localhost:8080/cluster` | O que a **API** acha que é verdade. |
 | `docker compose logs -f monitor` | Decisões do monitor: detecção, candidatos (LSN), STONITH, promoção. |
-| `./docker/scripts/chaos.sh` | Injeta falhas de rede: `latency <nó> <ms>`, `latency-clear <nó>`, `partition <nó>`, `heal <nó>`. |
+| `./docker/scripts/chaos.sh` | Injeta falhas de rede: `latency <nó> <ms>`, `latency-clear <nó>`, `partition <nó>`, `heal <nó>`, `throttle <origem> <destino> <taxa>`, `throttle-clear <origem>`. |
+| `./docker/scripts/load.sh` | Volume: `seed [MB]` (carga inicial), `write [MB/s] [seg]` (escrita contínua via `pgbench`), `stats`. |
+| `./docker/scripts/replication-watch.sh` | Painel ao vivo: WAL gerado (MB/s), `pg_wal` do primary, progresso do `pg_basebackup`, atraso e **folga de segmentos** por réplica, slots. `CSV=arquivo` grava a série. |
+| `./docker/scripts/replica-lab.sh` | Réplica nova (`postgres-follower-4`): `add`, `stop`/`start`, `remove`, `throttle`, `wal` (retenção), `checkpoint`, `logs`. |
 
 Nomes para os comandos `docker`: `postgres-leader`, `postgres-follower-1/2/3`, `pg-monitor`,
 `products-api`. A rede é `poc-replication-db_replnet`.
@@ -394,6 +397,123 @@ dele ficam no volume do container parado até alguém dar `start` (e então ele 
 **Dois primaries mesmo assim?** (por exemplo, `pg_promote()` manual): com fencing o monitor
 desliga o de **menor timeline** (`FENCING: vencedor = ...`).
 
+
+### 8. Réplica nova com o leader recebendo escrita
+
+**Hipótese:** dá para adicionar uma réplica sem parar a escrita. O `pg_basebackup` copia os
+arquivos enquanto o WAL gerado *durante* a cópia chega por uma segunda conexão (stream); ao
+terminar, a réplica aplica esse WAL e entra em `streaming`, alcançando o primary com as escritas
+ainda acontecendo.
+
+Com poucos dados tudo acontece em 1 segundo e não há o que ver. Por isso o laboratório usa uma
+tabela de carga (`ingest_events`, ~1 KB/linha, fora da API) e limita a banda primary → réplica.
+
+**Preparar (uma vez):**
+
+```bash
+docker compose down -v                     # o wal_keep_size agora vem do postgresql.conf (initdb)
+PG_FSYNC=off docker compose up -d --build  # ver nota sobre disco abaixo
+./docker/scripts/load.sh seed 1024         # ~1 GB em ingest_events
+```
+
+**Rodar** (3 terminais):
+
+```bash
+# T1: painel (opcional: CSV=/tmp/exp8.csv para guardar a série)
+./docker/scripts/replication-watch.sh
+# T2: escrita contínua, ~5 MB/s de WAL por 10 min
+./docker/scripts/load.sh write 5 600
+# T3: a réplica nova, com banda limitada a ~20 MB/s
+./docker/scripts/replica-lab.sh add --throttle 160mbit
+```
+
+**O que observar no painel, em ordem:**
+
+| Fase | Painel |
+|------|--------|
+| Cópia | `pg_basebackup em andamento`: fase `streaming database files`, `progresso` subindo. Em `pg_stat_replication` aparece `pg_basebackup` (`state=backup`, a cópia) e, em slots, `pg_basebackup_<pid>` **temporário**: é ele que garante que o WAL da cópia não seja reciclado. |
+| Fim da cópia | Linha some; f4 faz *recovery* do WAL recebido durante a cópia (`docker logs`: `redo starts`… `consistent recovery state reached`). |
+| Alcance | `f4` aparece com `state=catchup` e `falta_aplicar` caindo; depois `streaming`, `async`, atraso ~0 **com `gerando X MB/s` ainda > 0**. `linhas: N de M` converge. |
+
+f4 fica `async`: não está em `synchronous_standby_names` e por isso o atraso dela não segura os
+commits. Se estivesse na lista síncrona, o Postgres só a consideraria depois de chegar a
+`streaming`.
+
+Variações:
+
+- `--max-rate 10M`: limita só a cópia dos arquivos (o stream de WAL fica livre).
+- `CLONE_CHECKPOINT=spread` (variável de ambiente ao rodar `add`): o clone espera um checkpoint
+  "espalhado" antes de copiar o primeiro byte. Com o padrão do Postgres
+  (`checkpoint_completion_target=0.9`, `checkpoint_timeout=5min`), são minutos parados em
+  `waiting for checkpoint to finish`. O laboratório usa `fast` por padrão.
+
+**Desfazer:** `./docker/scripts/replica-lab.sh remove` (container, volume e slot).
+
+### 9. Réplica quebrada pela reciclagem do WAL
+
+**Hipótese:** sem slot, o primary guarda só `wal_keep_size` de WAL além do necessário para ele
+mesmo. Réplica que fica para trás disso pede um segmento que já foi apagado/reciclado no
+checkpoint e **não se recupera sozinha**: só reclonando.
+
+A coluna **`folga`** do painel é a distância, em segmentos de 16 MB, entre o segmento que a
+réplica ainda precisa ler (`seg_que_precisa`) e o segmento mais antigo do `pg_wal` do primary.
+Quando chega a 0 e ocorre um checkpoint, a réplica quebra.
+
+Parta de uma f4 em `streaming` (experiência 8) e reduza a retenção:
+
+```bash
+./docker/scripts/replica-lab.sh wal 64MB 256MB     # wal_keep_size, max_wal_size (checkpoints frequentes)
+```
+
+#### 9a. Réplica fora do ar enquanto o primary escreve
+
+```bash
+./docker/scripts/replica-lab.sh stop               # mostra o LSN em que ela parou
+./docker/scripts/load.sh write 0 60                # escrita sem limite por 60s (centenas de MB)
+./docker/scripts/replica-lab.sh checkpoint         # é aqui que o WAL velho é removido
+./docker/scripts/replica-lab.sh start
+./docker/scripts/replica-lab.sh logs
+```
+
+Resultado (reproduzido neste laboratório):
+
+```
+LOG:  started streaming WAL from primary at 0/AE000000 on timeline 1
+FATAL:  could not receive data from WAL stream: ERROR:  requested WAL segment 0000000100000000000000AE has already been removed
+```
+
+A f4 entra num laço reconectando e falhando. Note que **ela abre para leitura** (`ready to accept
+read-only connections`) e responde consultas com dados velhos: quem só olha "o nó está de pé"
+não percebe o problema. No painel ela some de `pg_stat_replication`.
+
+#### 9b. Réplica lenta demais (banda menor que a taxa de escrita)
+
+Mais próximo do real: a réplica está conectada, mas consome WAL mais devagar do que o primary gera.
+
+```bash
+./docker/scripts/load.sh write 5 900               # T2
+./docker/scripts/replica-lab.sh throttle 8mbit     # ~1 MB/s para a f4
+```
+
+No painel: `falta_enviar` cresce, `folga` cai a cada ciclo até 0; no próximo checkpoint o
+walsender não encontra o segmento e derruba a conexão com o mesmo erro.
+
+#### Como se resolve
+
+- **Reclonar** (o que um nó quebrado assim exige): `replica-lab.sh remove` e `add`.
+- **Evitar com slot:** `./docker/scripts/replica-lab.sh add --slot` cria o slot físico `f4`. O
+  primary passa a reter **todo** o WAL que a f4 não consumiu. Repita 9a/9b: a f4 sobrevive, e
+  em troca o painel mostra `wal_retido` do slot e o tamanho do `pg_wal` crescendo sem limite.
+  Réplica morta com slot = disco do **primary** enchendo.
+- **Limitar o slot:** `./docker/scripts/replica-lab.sh wal 64MB 256MB 512MB` (terceiro valor =
+  `max_slot_wal_keep_size`). Passado o limite, `wal_status` vai de `reserved` → `extended` →
+  `unreserved` → `lost` (coluna `ate_perder` chega a 0) e a réplica quebra do mesmo jeito,
+  mas o primary é protegido.
+- **Clone com `--fetch`** (`add --fetch`): o `pg_basebackup` busca o WAL só no fim, **sem slot
+  temporário**. Com retenção baixa e cópia lenta, o próprio clone falha com o mesmo erro.
+
+**Desfazer:** `./docker/scripts/replica-lab.sh wal 1GB 1GB` e `./docker/scripts/replica-lab.sh remove`.
+
 ---
 
 ## Fencing: evitando o split-brain
@@ -428,6 +548,9 @@ Boas para discutir; nada disso é acidente:
   na experiência 7).
 - A API não tem timeout de escrita: com follower caído a requisição fica pendurada.
 - A escolha do candidato usa o maior LSN *recebido*, não necessariamente aplicado.
+- O slot `f4` (experiência 9) existe só no primary em que foi criado: depois de um failover a f4
+  procura um slot que não existe no novo primary.
+- `postgres-follower-4` não está em `DB_NODE_URLS` (a API não a usa) nem no `cluster-status.sh`.
 
 ---
 
@@ -442,6 +565,7 @@ Boas para discutir; nada disso é acidente:
 | postgres-follower-1 | 5433  | 5432      |
 | postgres-follower-2 | 5434  | 5432      |
 | postgres-follower-3 | 5435  | 5432      |
+| postgres-follower-4 | 5436  | 5432      |
 
 ### Credenciais (POC)
 
@@ -455,6 +579,8 @@ Boas para discutir; nada disso é acidente:
 | `FENCING` | host → compose | `off` | Liga STONITH + reclone do ex-leader |
 | `DB_NODE_URLS` | API | 4 nós | Todos os nós; papéis são descobertos em runtime |
 | `INTERVAL`, `FAIL_THRESHOLD` | monitor | `2`, `3` | Intervalo e checagens antes do failover |
+| `PG_FSYNC` | host → compose | `on` | `off` desliga `fsync`/`wal_init_zero` em todos os nós (laboratório de volume) |
+| `CLONE_MAX_RATE`, `CLONE_WAL_METHOD`, `CLONE_CHECKPOINT`, `REPLICATION_SLOT` | f4 | vazio, `stream`, `fast`, vazio | Opções do `pg_basebackup` da réplica nova (`replica-lab.sh add` preenche) |
 
 ### Estrutura
 
@@ -470,7 +596,10 @@ Boas para discutir; nada disso é acidente:
 │   ├── common/common.sh                # helpers psql (role_of, find_primary, timeline_of)
 │   └── scripts/
 │       ├── cluster-status.sh           # papel/timeline/ids por nó
-│       └── chaos.sh                    # latência e partição de rede
+│       ├── chaos.sh                    # latência, partição e limite de banda
+│       ├── load.sh                     # volume: seed e escrita contínua (pgbench)
+│       ├── replication-watch.sh        # painel de replicação/WAL (+ CSV)
+│       └── replica-lab.sh              # réplica nova (f4), retenção de WAL, checkpoint
 └── src/main/java/br/com/replication/poc/
     ├── controller/                     # ProductController, ClusterController (/cluster)
     ├── service/                        # regra de negócio e transações (ProductService)

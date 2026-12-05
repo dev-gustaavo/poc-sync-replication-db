@@ -4,7 +4,7 @@ x-node-env: &node-env
   REPL_USER: replicator
   REPL_PASSWORD: replicator_pwd
   # Usados pelo entrypoint/monitor para descobrir quem e primary.
-  PEERS: postgres-leader postgres-follower-1 postgres-follower-2 postgres-follower-3
+  PEERS: postgres-leader postgres-follower-1 postgres-follower-2 postgres-follower-3 postgres-follower-4
   DB_USER: app
   DB_PASSWORD: app_password
   DB_NAME: products
@@ -24,15 +24,21 @@ x-pg-command: &pg-command
   - max_wal_senders=10
   - -c
   - max_replication_slots=10
-  # Evita "requested WAL segment has already been removed" quando os followers clonam em paralelo
-  # e quando standbys se reapontam para o novo primary.
-  - -c
-  - wal_keep_size=1GB
+  # wal_keep_size NAO fica aqui: parametro de linha de comando vence ALTER SYSTEM, e o laboratorio
+  # de WAL (docker/scripts/replica-lab.sh wal ...) precisa muda-lo em runtime. Valor inicial (1GB)
+  # vem de docker/leader/10-init-replication.sh e e herdado pelos clones.
   - -c
   - synchronous_commit=on
   # Standby percebe primary morto/isolado em ~10s (padrao 60s); acelera os experimentos de particao.
   - -c
   - wal_receiver_timeout=10s
+  # Laboratorio de volume (experiencias 8 e 9): 5 nos fazendo fsync no MESMO disco do host saturam
+  # o IO e o commit sincrono passa a esperar o disco, nao a rede. PG_FSYNC=off troca durabilidade
+  # (irrelevante aqui) por throughput. Padrao on: os demais experimentos seguem fieis.
+  - -c
+  - fsync=${PG_FSYNC:-on}
+  - -c
+  - wal_init_zero=${PG_FSYNC:-on}
   # synchronous_standby_names NAO fica aqui: o entrypoint repassa estes -c ao servidor
   # temporario do initdb, e o CREATE DATABASE travaria esperando followers inexistentes.
   # Valor inicial vem de docker/leader/10-init-replication.sh; apos failover o monitor reescreve.
@@ -148,6 +154,40 @@ services:
     networks:
       - replnet
 
+  postgres-follower-4:
+    <<: *pg-image
+    container_name: postgres-follower-4
+    # "Replica nova": NAO sobe no `docker compose up` padrao. Entra com o cluster ja recebendo
+    # escrita: ./docker/scripts/replica-lab.sh add (ver README, experiencia 8).
+    profiles: ["new-replica"]
+    restart: on-failure
+    depends_on:
+      postgres-leader:
+        condition: service_healthy
+    environment:
+      <<: *node-env
+      NODE_HOST: postgres-follower-4
+      NODE_NAME: f4
+      INITIAL_ROLE: standby
+      # Opcionais do clone (repassados por replica-lab.sh):
+      CLONE_MAX_RATE: ${CLONE_MAX_RATE:-}       # pg_basebackup --max-rate (ex.: 20M)
+      CLONE_WAL_METHOD: ${CLONE_WAL_METHOD:-stream}  # stream | fetch
+      CLONE_CHECKPOINT: ${CLONE_CHECKPOINT:-fast}    # fast | spread
+      REPLICATION_SLOT: ${REPLICATION_SLOT:-}   # slot fisico permanente no primary (ex.: f4)
+      PGDATA: /var/lib/postgresql/data
+    cap_add:
+      - NET_ADMIN   # tc netem (chaos.sh latency)
+    entrypoint: ["/usr/local/bin/node-entrypoint.sh"]
+    command: *pg-command
+    volumes:
+      - follower4-data:/var/lib/postgresql/data
+      - ./docker/node/entrypoint.sh:/usr/local/bin/node-entrypoint.sh:ro
+      - ./docker/common/common.sh:/usr/local/bin/common.sh:ro
+    ports:
+      - "5436:5432"
+    networks:
+      - replnet
+
   # Failover caseiro: detecta primary morto, promove o standby com maior LSN e reaponta os demais.
   # E um ponto unico de falha (ver README) — proposital, para fins didaticos.
   monitor:
@@ -198,6 +238,7 @@ volumes:
   follower1-data:
   follower2-data:
   follower3-data:
+  follower4-data:
 networks:
   replnet:
     driver: bridge
